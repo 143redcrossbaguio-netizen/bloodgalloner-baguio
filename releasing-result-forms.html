@@ -10,6 +10,9 @@
 <script src="https://www.gstatic.com/firebasejs/10.5.0/firebase-database-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.5.0/firebase-firestore-compat.js"></script>
 
+<script src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+
 <style>
 *{box-sizing:border-box;}
 body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif;background:#f4f5f7;color:#1f2937;}
@@ -104,6 +107,7 @@ table.lst input.miss{border-color:#c62828 !important;background:#fff5f5;}
 .sheet{position:relative;background:#fff;overflow:hidden;margin:0 auto;break-after:page;page-break-after:always;}
 .sheet:last-child{break-after:auto;page-break-after:auto;}
 .slot{height:50%;display:flex;align-items:center;justify-content:center;}
+.fit{transform-origin:center center;}
 .rform{width:700px;font-family:Arial,Helvetica,sans-serif;color:#1f3864;font-size:13px;line-height:1.25;}
 .rf-head{display:grid;grid-template-columns:21.7% 78.3%;align-items:center;}
 .rf-head img{width:66px;height:66px;display:block;margin-left:22px;}
@@ -187,6 +191,7 @@ table.rf-tests{width:100%;border-collapse:collapse;margin-top:12px;table-layout:
       <span style="flex:1"></span>
       <label class="chk"><input type="checkbox" class="useDate"> Add today's date <small class="todayTxt"></small></label>
       <button class="btn red" id="sPrint" type="button">PRINT</button>
+      <button class="btn dark" id="sPdf" type="button">SAVE AS PDF</button>
     </div>
   </div>
 
@@ -314,9 +319,9 @@ var COMPS = { WB:"Whole Blood", PRBC:"Packed Red Blood Cell", PC:"Platelet Conce
 var COMP_ORDER = ["WB","PRBC","PC","FFP","CRYO"];
 var BTS = ["O Positive","A Positive","B Positive","AB Positive","O Negative","A Negative","B Negative","AB Negative"];
 var PAPERS = {
-  short:{ name:"Short bond", dim:"8.5 × 11 in", size:"8.5in 11in", w:816, h:1054 },
-  long: { name:"Long bond",  dim:"8.5 × 13 in", size:"8.5in 13in", w:816, h:1246 },
-  a4:   { name:"A4",         dim:"210 × 297 mm", size:"A4",        w:793, h:1120 }
+  short:{ name:"Short bond", dim:"8.5 × 11 in", size:"8.5in 11in", w:816, h:1054, mm:[215.9,279.4] },
+  long: { name:"Long bond",  dim:"8.5 × 13 in", size:"8.5in 13in", w:816, h:1246, mm:[215.9,330.2] },
+  a4:   { name:"A4",         dim:"210 × 297 mm", size:"A4",        w:793, h:1120, mm:[210,297] }
 };
 var MONTHS = ["January","February","March","April","May","June","July","August","September","October","November","December"];
 var MAX_PER_ROW = 500;
@@ -756,7 +761,10 @@ function formHTML(it){
 }
 function sheetHTML(a, b, cls){
   var P = PAPERS[paper], fa = formHTML(a), fb = b ? formHTML(b) : fa;
-  return '<div class="sheet ' + (cls || "") + '" style="width:' + P.w + 'px;height:' + P.h + 'px"><div class="slot">' + fa + '</div><div class="slot">' + fb + '</div></div>';
+  /* make the forms fill taller paper (long bond) – same size as before on short bond */
+  var k = Math.min(P.h / PAPERS.short.h, (P.w * 0.96) / 700);
+  var st = k > 1.001 ? ' style="transform:scale(' + k.toFixed(4) + ')"' : '';
+  return '<div class="sheet ' + (cls || "") + '" style="width:' + P.w + 'px;height:' + P.h + 'px"><div class="slot"><div class="fit"' + st + '>' + fa + '</div></div><div class="slot"><div class="fit"' + st + '>' + fb + '</div></div></div>';
 }
 function sheetCount(n){ return Math.ceil(n / 2); }
 
@@ -1074,7 +1082,7 @@ function pickedPaper(){
   var r = document.querySelector('input[name="paperSel"]:checked');
   return r ? r.value : paper;
 }
-function printItems(items){
+function printItems(items, asPdf){
   if(!items.length){ alert("Nothing to print yet. Enter a serial number first."); return; }
   var seenS = {}, dupS = [];
   items.forEach(function(i){ if(seenS[i.serial] && dupS.indexOf(i.serial) < 0) dupS.push(i.serial); seenS[i.serial] = true; });
@@ -1099,12 +1107,36 @@ function printItems(items){
         fixList.slice(0, 10).map(function(i){ return i.serial + ": " + (i.bagDB || "no bag type") + " → " + i.bag + " (" + i.comp + ")"; }).join("\n") + (fixList.length > 10 ? "\n…" : "") +
         (res.failed.length ? "\n\nCould NOT update:\n" + res.failed.slice(0, 5).join("\n") : ""));
     }
+    if(asPdf){ savePdf(items); return; }
     var pg = [];
     for(var q = 0; q < items.length; q += 2) pg.push(sheetHTML(items[q], items[q + 1] || null, ""));
     $("printArea").innerHTML = pg.join("");
     $("pageStyle").textContent = "@page{size:" + PAPERS[paper].size + ";margin:0;}";
     setTimeout(function(){ window.print(); }, 250);
   });
+}
+async function savePdf(items){
+  var btn = $("sPdf"), old = btn.textContent;
+  if(!window.html2canvas || !window.jspdf){ alert("The PDF tools could not be loaded. Please check your internet connection and try again."); return; }
+  btn.disabled = true; btn.textContent = "SAVING…";
+  var holder = document.createElement("div");
+  holder.style.cssText = "position:fixed;left:-20000px;top:0;background:#fff;";
+  document.body.appendChild(holder);
+  try{
+    var P = PAPERS[paper];
+    var pdf = new window.jspdf.jsPDF({ unit:"mm", format:P.mm, orientation:"portrait", compress:true });
+    for(var q = 0, pageNo = 0; q < items.length; q += 2, pageNo++){
+      holder.innerHTML = sheetHTML(items[q], items[q + 1] || null, "");
+      var el = holder.firstChild;
+      var cv = await window.html2canvas(el, { scale:2, backgroundColor:"#fff", useCORS:true, logging:false, width:P.w, height:P.h });
+      if(pageNo) pdf.addPage(P.mm, "portrait");
+      pdf.addImage(cv.toDataURL("image/jpeg", 0.95), "JPEG", 0, 0, P.mm[0], P.mm[1]);
+    }
+    var first = items[0].serial, last = items[items.length - 1].serial;
+    pdf.save("Result-Forms_" + first + (last !== first ? "_to_" + last : "") + ".pdf");
+  }catch(e){ console.error(e); alert("Could not create the PDF: " + ((e && e.message) || e)); }
+  document.body.removeChild(holder);
+  btn.disabled = false; btn.textContent = old;
 }
 window.addEventListener("afterprint", function(){ $("printArea").innerHTML = ""; });
 
@@ -1437,6 +1469,7 @@ function bindUI(){
     rows = [newRow()]; rowPvIdx = 0; renderRows(); previewMode = "single"; renderPreview();
   });
   $("sPrint").addEventListener("click", function(){ previewMode = "single"; printItems(rowItems()); });
+  $("sPdf").addEventListener("click", function(){ previewMode = "single"; printItems(rowItems(), true); });
 
   document.querySelectorAll(".useDate").forEach(function(cb){
     cb.addEventListener("change", function(){
