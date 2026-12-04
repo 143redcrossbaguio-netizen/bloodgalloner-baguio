@@ -532,6 +532,25 @@ function bagMsg(serial, comp){
   return { cls:"muted", text:"" };
 }
 
+/* the form's blood type checked against the donor record (a blank form value never erases the record) */
+function btInfo(serial, bt){
+  var c = CACHE.get(serial), o = { found:!!(c && c.id), btDB:"", raw:"", id:"", dirty:false, dup:false, conflict:false };
+  if(!o.found) return o;
+  o.btDB = c.bt || ""; o.raw = c.btRaw || ""; o.id = c.id; o.dup = c.n > 1; o.conflict = !!c.btConflict;
+  o.dirty = !!bt && !o.dup && bt !== o.btDB;
+  return o;
+}
+/* "O Positive" -> "O+", the format donor tracking uses */
+function btShort(bt){ return String(bt || "").replace(" Positive", "+").replace(" Negative", "-"); }
+function btWas(bi){ return btShort(bi.btDB) || bi.raw || "(blank)"; }
+function btMsg(serial, bt){
+  var bi = btInfo(serial, bt);
+  if(!bi.found) return { cls:"muted", text:"" };
+  if(bi.dup) return { cls:"warn", text:"⚠ Several donor records have this serial" + (bi.conflict ? " with DIFFERENT blood types" : "") + " – the blood type will not be updated in tracking." };
+  if(bi.dirty) return { cls:"warn", text:"↻ Tracking blood type is " + btWas(bi) + " – will be changed to " + btShort(bt) + " when you print." };
+  return { cls:"muted", text:"" };
+}
+
 /* ═════════ serial helpers ═════════ */
 function parseSerial(s){
   s = String(s || "").toUpperCase().replace(/\s+/g,"");
@@ -648,14 +667,15 @@ async function queryChunk(chunk){
     var raw = String(d[L.serialField] == null ? "" : d[L.serialField]).toUpperCase().replace(/\s+/g, "");
     var hit = chunk.filter(function(s){ return s === raw || digitsOf(s) === raw; })[0];
     if(!hit) return;
-    (found[hit] = found[hit] || []).push({ ext:resolveExtDate(d), bt:resolveBT(d), bag:normBag(d.bloodBagType), id:doc.id });
+    (found[hit] = found[hit] || []).push({ ext:resolveExtDate(d), bt:resolveBT(d), bag:normBag(d.bloodBagType), btRaw:String(d[L.bloodField || "bloodType"] || d.bloodType || "").trim(), id:doc.id });
   });
   Object.keys(found).forEach(function(s){
     var list = found[s], withDate = list.filter(function(x){ return x.ext; }), exts = {};
     withDate.forEach(function(x){ exts[x.ext] = 1; });
     var pick = withDate[0] || list[0];
     var bt = (list.filter(function(x){ return x.bt; })[0] || {}).bt || "";
-    CACHE.set(s, { ext:pick.ext, bt:bt, bag:pick.bag || "", id:pick.id, n:list.length, conflict:Object.keys(exts).length > 1 });
+    var bts = {}; list.forEach(function(x){ if(x.bt) bts[x.bt] = 1; });
+    CACHE.set(s, { ext:pick.ext, bt:bt, btRaw:pick.btRaw || "", btConflict:Object.keys(bts).length > 1, bag:pick.bag || "", id:pick.id, n:list.length, conflict:Object.keys(exts).length > 1 });
   });
 }
 async function fetchTracking(serials){
@@ -874,6 +894,8 @@ function rowParts(r){
   if(r.compBad) parts.push({ cls:"warn", text:"⚠ Unknown component – type WB, PRBC, PC, FFP or CRYO, or scan the label." });
   var b = bagMsg(r.serial, r.comp);
   if(b.text) parts.push(b);
+  var t2 = btMsg(r.serial, r.bt);
+  if(t2.text) parts.push(t2);
   return parts;
 }
 function syncRow(r){
@@ -1035,7 +1057,8 @@ function renderListTable(){
         '<td><select class="tBt">' + sel + '</select></td>' +
         '<td><input type="date" class="tExt' + (it.ext ? "" : " miss") + '" value="' + esc(it.ext) + '"></td>' +
         '<td><input type="date" class="tExp" value="' + esc(it.exp) + '"></td>' +
-        '<td>' + stateText(it.state) + (it.bagDirty ? ' <span class="ok" title="Donor record: ' + esc(it.bagDB || "no bag type") + ' → ' + esc(it.bag) + '">↻ bag</span>' : '') + '</td><td><button class="btn grey sm tDel" type="button" title="Remove from list">&#10005;</button></td></tr>';
+        '<td>' + stateText(it.state) + (it.bagDirty ? ' <span class="ok" title="Donor record: ' + esc(it.bagDB || "no bag type") + ' → ' + esc(it.bag) + '">↻ bag</span>' : '') +
+        (btInfo(it.serial, it.bt).dirty ? ' <span class="warn" title="Tracking: ' + esc(btWas(btInfo(it.serial, it.bt))) + ' → ' + esc(btShort(it.bt)) + '">↻ blood type</span>' : '') + '</td><td><button class="btn grey sm tDel" type="button" title="Remove from list">&#10005;</button></td></tr>';
     }).join("") + '</tbody></table>';
 }
 
@@ -1065,6 +1088,38 @@ function afterSync(){
   renderPreview();
 }
 
+
+/* ═════════ donor database: blood type corrected from the result form ═════════ */
+/* one entry per serial; a serial entered with two different blood types is never written */
+function btChanges(items){
+  var seen = {}, order = [], clash = [];
+  items.forEach(function(i){
+    if(!i.bt) return;
+    if(!seen[i.serial]){ seen[i.serial] = { serial:i.serial, bt:i.bt, mixed:false }; order.push(seen[i.serial]); }
+    else if(seen[i.serial].bt !== i.bt) seen[i.serial].mixed = true;
+  });
+  var list = [];
+  order.forEach(function(e){
+    var bi = btInfo(e.serial, e.bt);
+    if(e.mixed){ clash.push(e.serial); return; }
+    if(bi.dirty) list.push({ serial:e.serial, bt:e.bt, id:bi.id, was:btWas(bi), to:btShort(e.bt) });
+  });
+  return { list:list, clash:clash };
+}
+async function syncBtChanges(list){
+  var done = [], failed = [], L = settings.lookup;
+  for(var i = 0; i < list.length; i++){
+    var it = list[i];
+    try{
+      var data = { bloodType: it.to };
+      if(L.bloodField && L.bloodField !== "bloodType") data[L.bloodField] = it.to;
+      await fs.collection(L.collection).doc(it.id).update(data);
+      var c = CACHE.get(it.serial); if(c){ c.bt = it.bt; c.btRaw = it.to; }
+      done.push(it);
+    }catch(e){ console.error("Donor update error:", e); failed.push(it.serial + ": " + ((e && e.message) || e)); }
+  }
+  return { done:done, failed:failed };
+}
 
 /* ═════════ printing ═════════ */
 var pendingPrint = null;
@@ -1098,6 +1153,21 @@ function printItems(items, asPdf){
     if(!confirm("Some forms need checking: " + parts.join("; ") + ".\n\nPrint anyway?")) return;
   }
   askPaper(items, async function(){
+    /* ask BEFORE anything is written: Cancel = no changes and no printing */
+    var bc = btChanges(items);
+    if(bc.clash.length){ alert("These serial numbers have two different blood types on the forms:\n\n" + bc.clash.join("\n") + "\n\nPlease correct them before printing."); return; }
+    if(bc.list.length && !confirm("Blood type will ALSO be changed in donor tracking (" + bc.list.length + "):\n\n" +
+      bc.list.slice(0, 15).map(function(i){ return i.serial + ":  " + i.was + "  →  " + i.to; }).join("\n") +
+      (bc.list.length > 15 ? "\n…and " + (bc.list.length - 15) + " more" : "") +
+      "\n\nOK = update tracking and continue\nCancel = change nothing and go back")) return;
+    if(bc.list.length){
+      var br = await syncBtChanges(bc.list);
+      afterSync();
+      alert("Donor database updated: " + br.done.length + " blood type(s) changed.\n\n" +
+        br.done.slice(0, 10).map(function(i){ return i.serial + ": " + i.was + " → " + i.to; }).join("\n") + (br.done.length > 10 ? "\n…" : "") +
+        (br.failed.length ? "\n\nCould NOT update:\n" + br.failed.slice(0, 5).join("\n") : ""));
+      if(br.failed.length && !confirm("Some blood types were NOT saved to tracking. Print anyway?")) return;
+    }
     var fixList = items.filter(function(i){ return i.bagDirty; }), seen = {};
     fixList = fixList.filter(function(i){ if(seen[i.serial]) return false; seen[i.serial] = 1; return true; });
     if(fixList.length){
