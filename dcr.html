@@ -37,6 +37,9 @@ table.rows td.n{width:44px;text-align:center;color:#777;font-size:12px}
 tr.dupRow td{background:#ffebee}
 tr.dupRow input.or{border-color:#c62828;background:#ffebee;font-weight:bold}
 tr.lkrow input{background:#f3f8f3}
+tr.offRow td{background:#eee}
+tr.offRow .amt{color:#c62828}
+.amt s{color:#999;font-weight:normal;margin-right:6px}
 .u{background:#1565c0;padding:6px 9px}
 .x{background:#c62828;padding:6px 10px}
 .totalBar{display:flex;justify-content:flex-end;gap:24px;margin-top:12px;font-size:15px}
@@ -134,6 +137,27 @@ details.sigBox summary span{color:#666;font-size:13px}
 </div>
 
 <script src="dcr-common.js?v=20261111b"></script>
+<script>
+/* Lines whose remarks say cancelled / refunded / void / not included stay visible but count as 0. */
+window.DCRX = {
+  excluded(t){
+    const s = String(t || "").toUpperCase();
+    if(/\b(NOT|NO|NON|PARTIAL|PARTIALLY)[\s-]*(CANCEL|REFUND|VOID)/.test(s)) return false;
+    return /\b(CANCEL|REFUND|VOID)|\bNOT[\s-]+INCLUDED\b|\bEXCLUDED?\b/.test(s);
+  },
+  /* same as DCR.buildDay, with excluded lines zeroed (the saved data is not changed) */
+  buildDay(D, date, rels, saved, prices, defs){
+    const meta = {}; Object.keys(saved.lineMeta || {}).forEach(id => {
+      const m = saved.lineMeta[id] || {};
+      meta[id] = this.excluded(m.remarks) ? { ...m, ov:{ ...(m.ov || {}), gross:0, discount:0 } } : m;
+    });
+    const extras = D.arr(saved.extras).map(x => this.excluded(x.remarks) ? { ...x, gross:0, discount:0 } : x);
+    const rec = D.buildDay(date, rels, { ...saved, lineMeta:meta, extras }, prices, defs);
+    rec.rows.forEach(r => { if(this.excluded(r.remarks)){ r.amount = 0; r.waived = true; if("gross" in r) r.gross = 0; if("discount" in r) r.discount = 0; } });
+    return rec;
+  }
+};
+</script>
 <script type="module">
 if(!window.DCR || typeof window.DCR.buildDay !== "function"){
   document.body.innerHTML = '<div style="max-width:620px;margin:60px auto;font-family:Arial;background:#fff3e0;color:#bf360c;padding:22px;border-radius:10px;line-height:1.5"><b>The file dcr-common.js is the OLD version.</b><br>Upload the new dcr-common.js to the same folder as this page (replace the old one), wait a minute for GitHub Pages to update, then press Cmd+Shift+R to refresh.</div>';
@@ -176,6 +200,9 @@ let prices = {};
 let unsub = null, saveTimer = null, touched = false, sigDirty = false, pendingRender = false, items = [];
 const openSig = new Set();
 
+let dayLoaded = false, relsReady = false, loadSeq = 0;
+const isOff = v => window.DCRX.excluded(v.remarks);
+const netHtml = v => isOff(v) ? `<s>${D.money(netOf(v))}</s>0.00` : D.money(netOf(v));
 let lastToday = D.todayISO();   /* Philippine date the page last worked from */
 function setStatus(msg, kind){ const s=$("status"); s.textContent = msg; s.className = "status" + (kind ? " " + kind : ""); }
 const lkey = d => String(d||"").trim().toUpperCase().replace(/[.#$\[\]\/]/g, "_");
@@ -223,7 +250,7 @@ function renderRows(){
   body.innerHTML = items.map((it,i) => {
     const v = it.v, isR = it.kind === "r";
     const mark = isR ? (v.overridden ? '<span title="Edited here - differs from Releasing">✎</span> ' : "") : "";
-    return `<tr data-i="${i}" class="${v.or ? "" : "noor"}${isR ? " lkrow" : ""}${dups.has(i) ? " dupRow" : ""}">
+    return `<tr data-i="${i}" class="${v.or ? "" : "noor"}${isR ? " lkrow" : ""}${isOff(v) ? " offRow" : ""}${dups.has(i) ? " dupRow" : ""}">
       <td class="n">${isR ? '<span title="From Releasing Tracking">🔗</span> ' + mark : ""}${i+1}</td>
       <td><input class="or" data-f="or" value="${D.esc(v.or)}" placeholder="OR no."></td>
       <td><input data-f="name" value="${D.esc(v.name)}" style="text-transform:uppercase"></td>
@@ -231,7 +258,7 @@ function renderRows(){
       <td><input type="number" step="0.01" min="0" data-f="gross" value="${v.gross || ""}"></td>
       <td><input type="number" step="any" min="0" max="100" data-f="pct" value="${pctOf(v)}"></td>
       <td><input type="number" step="0.01" min="0" data-f="discount" value="${D.num(v.discount) || ""}"></td>
-      <td class="amt" data-f="net">${D.money(netOf(v))}</td>
+      <td class="amt" data-f="net">${netHtml(v)}</td>
       <td>${modeSelect(v.mode || "CASH")}</td>
       <td><input data-f="remarks" value="${D.esc(v.remarks || "")}" placeholder="Remarks"></td>
       <td>${isR
@@ -248,7 +275,7 @@ function dupWarning(){
 }
 function updateTotals(){
   let total = 0, disc = 0;
-  items.forEach(it => { const v = it.v; total += netOf(v); disc += Math.min(D.num(v.gross), D.num(v.discount)); });
+  items.forEach(it => { const v = it.v; if(isOff(v)) return; total += netOf(v); disc += Math.min(D.num(v.gross), D.num(v.discount)); });
   $("cnt").textContent = items.length; $("tot").textContent = D.money(total); $("totDisc").textContent = D.money(disc);
 }
 /* one place for every change: blood-release lines store an override, finance lines store the value itself */
@@ -264,12 +291,16 @@ $("rowsBody").addEventListener("input", e => {
   const tr = e.target.closest("tr"); if(!tr || tr.dataset.i === undefined) return;
   const it = items[+tr.dataset.i], f = e.target.dataset.f; if(!it || !f) return;
   const v = it.v;
-  if(f === "mode" || f === "remarks"){ setField(it, f, e.target.value); return; }
+  if(f === "mode" || f === "remarks"){
+    setField(it, f, e.target.value);
+    if(f === "remarks"){ tr.classList.toggle("offRow", isOff(v)); tr.querySelector('[data-f="net"]').innerHTML = netHtml(v); updateTotals(); }
+    return;
+  }
   if(f === "or" || f === "name" || f === "desc"){ setField(it, f, e.target.value); if(f === "or") tr.classList.toggle("noor", !e.target.value.trim()); return; }
   if(f === "gross"){ setField(it, "gross", D.num(e.target.value)); tr.querySelector('[data-f="pct"]').value = pctOf(v); }
   else if(f === "discount"){ setField(it, "discount", D.num(e.target.value)); tr.querySelector('[data-f="pct"]').value = pctOf(v); }
   else if(f === "pct"){ const p = Math.min(100, Math.max(0, D.num(e.target.value))); setField(it, "discount", D.r2(D.num(v.gross) * p / 100)); tr.querySelector('[data-f="discount"]').value = v.discount || ""; }
-  tr.querySelector('[data-f="net"]').textContent = D.money(netOf(v));
+  tr.querySelector('[data-f="net"]').innerHTML = netHtml(v);
   updateTotals();
 });
 $("rowsBody").addEventListener("change", e => {
@@ -320,7 +351,7 @@ $("addRowBtn").addEventListener("click", () => {
 function fillDescList(){ $("descList").innerHTML = Object.values(learned).sort((a,b) => (b.n||0)-(a.n||0)).map(x => `<option value="${D.esc(x.d)}"></option>`).join(""); }
 function learnFrom(){
   extras.forEach(x => {
-    const d = String(x.desc||"").trim().toUpperCase(); if(!d || !(D.num(x.gross) > 0)) return;
+    const d = String(x.desc||"").trim().toUpperCase(); if(!d || !(D.num(x.gross) > 0) || isOff(x)) return;
     const k = lkey(d), o = learned[k] || { n:0 };
     learned[k] = { d, a:D.num(x.gross), m:x.mode, n:(o.n||0) + (o.last === date + "|" + d ? 0 : 1), last:date + "|" + d };
   });
@@ -335,7 +366,7 @@ function scheduleSave(){
   touched = true; setSaveInfo("Saving…"); clearTimeout(saveTimer); saveTimer = setTimeout(doSave, 700);
 }
 function dayRecord(){
-  const cleanMeta = {}; Object.keys(meta).forEach(id => { const m = meta[id] || {}, hasOv = m.ov && Object.keys(m.ov).length; if(rels[id] && (m.remarks || (m.mode && m.mode !== "CASH") || hasOv)) cleanMeta[id] = { mode:m.mode || "CASH", remarks:m.remarks || "", ...(hasOv ? { ov:m.ov } : {}) }; });
+  const cleanMeta = {}; Object.keys(meta).forEach(id => { const m = meta[id] || {}, hasOv = m.ov && Object.keys(m.ov).length; if((!relsReady || rels[id]) && (m.remarks || (m.mode && m.mode !== "CASH") || hasOv)) cleanMeta[id] = { mode:m.mode || "CASH", remarks:m.remarks || "", ...(hasOv ? { ov:m.ov } : {}) }; });
   const ex = extras.filter(x => x.or || x.name || x.desc || D.num(x.gross) > 0).map(x => ({
     or:D.padOr(x.or), name:String(x.name||"").trim().toUpperCase(), desc:String(x.desc||"").trim().toUpperCase(),
     gross:D.r2(D.num(x.gross)), discount:D.r2(Math.min(D.num(x.gross), D.num(x.discount))), mode:x.mode || "CASH", remarks:String(x.remarks||"").trim() }));
@@ -345,7 +376,7 @@ function dayRecord(){
 }
 async function doSave(){
   clearTimeout(saveTimer); saveTimer = null;
-  if(!touched || !date) return;
+  if(!touched || !date || !dayLoaded) return;
   const d = date;
   try{
     await set(ref(db, "dcr/" + d), dayRecord());
@@ -464,7 +495,7 @@ $("padUse").addEventListener("click", () => {
 function currentRec(){
   const day = dayRecord(); const sg = {};
   SIGKEYS.forEach(s => { sg[s.k] = { ...day.signers[s.k], sig:signers[s.k].sig || "" }; });
-  return D.buildDay(date, rels, { ...day, signers:sg }, prices, null);
+  return window.DCRX.buildDay(D, date, rels, { ...day, signers:sg }, prices, null);
 }
 $("printBtn").addEventListener("click", () => { if(!date) return; D.openPrint(currentRec(), false); });
 $("xlsBtn").addEventListener("click", async () => {
@@ -486,11 +517,17 @@ function relsChanged(){
 async function loadDate(d){
   if(saveTimer) await doSave();
   if(unsub){ unsub(); unsub = null; }
-  date = d; touched = false; rels = {}; extras = []; meta = {};
+  const seq = ++loadSeq;
+  date = d; touched = false; dayLoaded = false; relsReady = false; rels = {}; extras = []; meta = {};
+  $("rowsBody").innerHTML = "";
   setStatus("Loading…"); setSaveInfo("All changes are saved automatically");
   let saved = {};
+  let failed = false;
   try{ saved = (await get(ref(db, "dcr/" + d))).val() || {}; }
-  catch(err){ console.error(err); setStatus("Could not open the DCR data: " + (err.message || err) + " — the Firebase rules for \"dcr\" must be published, and this must be a master account.", "err"); }
+  catch(err){ failed = true; console.error(err); setStatus("Could not open the DCR data: " + (err.message || err) + " — the Firebase rules for \"dcr\" must be published, and this must be a master account.", "err"); }
+  if(seq !== loadSeq) return;
+  if(failed){ setSaveInfo("Not loaded - nothing will be saved. Refresh the page.", true); return; }
+  dayLoaded = true;
   extras = D.arr(saved.extras).map(x => ({ or:D.padOr(x.or), name:x.name||"", desc:x.desc||"", gross:D.num(x.gross), discount:D.num(x.discount), mode:x.mode||"CASH", remarks:x.remarks||"" }));
   meta = saved.lineMeta || {};
   $("control").value = saved.control || ("BAGUIO-" + d.slice(0,4)); $("chapter").value = saved.chapter || "BAGUIO CITY CHAPTER"; $("note").value = saved.note || "";
@@ -500,7 +537,7 @@ async function loadDate(d){
     signers[s.k] = { name: sv.name || df.name || signers[s.k].name, title: sv.title || df.title || signers[s.k].title, sig: df.sig || "", showSig: sv.showSig !== false };
   });
   renderSigners(); renderRows();
-  unsub = onValue(query(ref(db, "releasing"), orderByChild("date"), equalTo(d)), snap => { rels = snap.val() || {}; relsChanged(); },
+  unsub = onValue(query(ref(db, "releasing"), orderByChild("date"), equalTo(d)), snap => { rels = snap.val() || {}; relsReady = true; relsChanged(); },
     err => { console.error(err); setStatus("Could not read Releasing records: " + (err.message || err), "err"); });
 }
 $("dcrDate").addEventListener("change", () => { if($("dcrDate").value) loadDate($("dcrDate").value); });
