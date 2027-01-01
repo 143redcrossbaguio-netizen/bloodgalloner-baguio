@@ -94,7 +94,7 @@ details.sigBox summary span{color:#666;font-size:13px}
   </div>
 
   <div class="card">
-    <h3>Collections <small style="color:#777;font-weight:normal">— 🔗 = blood release from Releasing Tracking (live, always the same). Everything is saved automatically.</small></h3>
+    <h3>Collections <small style="color:#777;font-weight:normal">— 🔗 = blood release from Releasing Tracking (live, correct it there). Lines you add are not counted in the units. Everything is saved automatically.</small></h3>
   <div class="topBar">
     <button class="b-blue" id="addRowBtn">+ ADD ROW</button>
     <button class="b-purple" id="printBtn">PREVIEW / PRINT</button>
@@ -114,6 +114,7 @@ details.sigBox summary span{color:#666;font-size:13px}
       </table>
     </div>
     <div class="totalBar"><span>Entries: <b id="cnt">0</b></span><span>Total discount: <b id="totDisc">0.00</b></span><span>TOTAL: <b id="tot">0.00</b></span></div>
+    <div style="text-align:right;margin-top:8px;font-size:14px">Units from Releasing Tracking: <b id="units"></b><span id="unitsOff" style="color:#c62828"></span></div>
     <datalist id="descList"></datalist>
   </div>
 
@@ -145,11 +146,34 @@ window.DCRX = {
     if(/\b(NOT|NO|NON|PARTIAL|PARTIALLY)[\s-]*(CANCEL|REFUND|VOID)/.test(s)) return false;
     return /\b(CANCEL|REFUND|VOID)|\bNOT[\s-]+INCLUDED\b|\bEXCLUDED?\b/.test(s);
   },
+  /* Releasing Tracking is the basis. Saved DCR edits are only used to fill an OR or name that Tracking left blank. */
+  trackOv(ov, base){
+    const out = {}; ["or","name"].forEach(k => { if(ov && ov[k] && !base[k]) out[k] = ov[k]; });
+    return out;
+  },
+  /* units issued per component, counted the same way as the monthly report */
+  units(list){
+    const out = { WB:0, PRBC:0, FFP:0, PC:0, CRYO:0 };
+    const add = items => Object.values(items || {}).forEach(i => {
+      if(!i) return;
+      const s = String(i.type || i.component || "").toUpperCase(), k = s.replace(/[^A-Z0-9]/g, "");
+      const c = ["WB","WHOLEBLOOD","450CC","450ML","450"].includes(k) ? "WB" : /PRBC|PACKEDRED|PACKEDRBC/.test(k) ? "PRBC"
+        : /FFP|FRESHFROZEN|PLASMA/.test(k) ? "FFP" : (k === "PC" || /PLATELET|PLTC/.test(k)) ? "PC" : /CRYO/.test(k) ? "CRYO" : "";
+      if(c) out[c] += Number(i.qty ?? i.quantity ?? i.units ?? 0) || 0;
+    });
+    list.forEach(e => {
+      add(e.issued);
+      if(!Object.keys(e.issued || {}).length) Object.values(e.bloodTypes || {}).forEach(b => add(b && b.issued));
+    });
+    return out;
+  },
+  unitsText(u){ return Object.keys(u).map(c => c + " " + u[c]).join(" · "); },
   /* same as DCR.buildDay, with excluded lines zeroed (the saved data is not changed) */
   buildDay(D, date, rels, saved, prices, defs){
     const meta = {}; Object.keys(saved.lineMeta || {}).forEach(id => {
       const m = saved.lineMeta[id] || {};
-      meta[id] = this.excluded(m.remarks) ? { ...m, ov:{ ...(m.ov || {}), gross:0, discount:0 } } : m;
+      const ov = rels[id] ? this.trackOv(m.ov, D.releaseLine(rels[id], prices)) : {};
+      meta[id] = { ...m, ov: this.excluded(m.remarks) ? { ...ov, gross:0, discount:0 } : ov };
     });
     const extras = D.arr(saved.extras).map(x => this.excluded(x.remarks) ? { ...x, gross:0, discount:0 } : x);
     const rec = D.buildDay(date, rels, { ...saved, lineMeta:meta, extras }, prices, defs);
@@ -218,9 +242,10 @@ function buildItems(){
     const e = rels[id]; if(!e || e.date !== date) return;
     const m = meta[id] || {};
     const v = { ...D.releaseLine(e, prices), mode:m.mode || "CASH", remarks:m.remarks || "" };
-    if(m.ov){ Object.assign(v, m.ov); v.overridden = true; }
+    const base = D.releaseLine(e, prices), ov = window.DCRX.trackOv(m.ov, base);
+    Object.assign(v, ov);
     v.amount = netOf(v);
-    out.push({ kind:"r", id, v });
+    out.push({ kind:"r", id, v, base });
   });
   extras.forEach(x => out.push({ kind:"x", v:x }));
   items = out.map((it,i) => ({it,i})).sort((a,b) => (D.orKey(a.it.v.or) - D.orKey(b.it.v.or)) || (a.i - b.i)).map(z => z.it);
@@ -249,15 +274,17 @@ function renderRows(){
   const dups = duplicateOrs();
   body.innerHTML = items.map((it,i) => {
     const v = it.v, isR = it.kind === "r";
+    const lock = isR ? ' readonly title="From Releasing Tracking - correct it there"' : "";
+    const lockIf = k => isR && it.base[k] ? lock : "";
     const mark = isR ? (v.overridden ? '<span title="Edited here - differs from Releasing">✎</span> ' : "") : "";
     return `<tr data-i="${i}" class="${v.or ? "" : "noor"}${isR ? " lkrow" : ""}${isOff(v) ? " offRow" : ""}${dups.has(i) ? " dupRow" : ""}">
       <td class="n">${isR ? '<span title="From Releasing Tracking">🔗</span> ' + mark : ""}${i+1}</td>
-      <td><input class="or" data-f="or" value="${D.esc(v.or)}" placeholder="OR no."></td>
-      <td><input data-f="name" value="${D.esc(v.name)}" style="text-transform:uppercase"></td>
-      <td><input data-f="desc" value="${D.esc(v.desc)}" style="text-transform:uppercase"${isR ? "" : ' list="descList"'}></td>
-      <td><input type="number" step="0.01" min="0" data-f="gross" value="${v.gross || ""}"></td>
-      <td><input type="number" step="any" min="0" max="100" data-f="pct" value="${pctOf(v)}"></td>
-      <td><input type="number" step="0.01" min="0" data-f="discount" value="${D.num(v.discount) || ""}"></td>
+      <td><input class="or" data-f="or" value="${D.esc(v.or)}" placeholder="OR no."${lockIf("or")}></td>
+      <td><input data-f="name" value="${D.esc(v.name)}" style="text-transform:uppercase"${lockIf("name")}></td>
+      <td><input data-f="desc" value="${D.esc(v.desc)}" style="text-transform:uppercase"${isR ? lock : ' list="descList"'}></td>
+      <td><input type="number" step="0.01" min="0" data-f="gross" value="${v.gross || ""}"${lock}></td>
+      <td><input type="number" step="any" min="0" max="100" data-f="pct" value="${pctOf(v)}"${lock}></td>
+      <td><input type="number" step="0.01" min="0" data-f="discount" value="${D.num(v.discount) || ""}"${lock}></td>
       <td class="amt" data-f="net">${netHtml(v)}</td>
       <td>${modeSelect(v.mode || "CASH")}</td>
       <td><input data-f="remarks" value="${D.esc(v.remarks || "")}" placeholder="Remarks"></td>
@@ -276,6 +303,10 @@ function dupWarning(){
 function updateTotals(){
   let total = 0, disc = 0;
   items.forEach(it => { const v = it.v; if(isOff(v)) return; total += netOf(v); disc += Math.min(D.num(v.gross), D.num(v.discount)); });
+  const day = Object.keys(rels).filter(id => rels[id] && rels[id].date === date);
+  const off = day.filter(id => window.DCRX.excluded((meta[id] || {}).remarks)).map(id => rels[id]);
+  $("units").textContent = window.DCRX.unitsText(window.DCRX.units(day.map(id => rels[id])));
+  $("unitsOff").textContent = off.length ? " (includes cancelled / refunded: " + window.DCRX.unitsText(window.DCRX.units(off)) + ")" : "";
   $("cnt").textContent = items.length; $("tot").textContent = D.money(total); $("totDisc").textContent = D.money(disc);
 }
 /* one place for every change: blood-release lines store an override, finance lines store the value itself */
