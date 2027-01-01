@@ -58,6 +58,8 @@ td.act button{margin-right:4px}
   <div class="tabs"><button id="tabDcr" class="on">BY DAY</button><button id="tabEnt">ALL ENTRIES</button></div>
   <div class="sum"><span id="sA">Days: <b id="sCount">0</b></span><span>Entries: <b id="sEntries">0</b></span><span>Total collected: <b id="sTotal">0.00</b></span><span>Cancelled / refunded (not counted): <b id="sOff">0</b></span></div>
 
+  <div class="sum"><span>Units from Releasing Tracking (whole period): <b id="sUnits"></b><span id="sUnitsOff" style="color:#c62828"></span></span></div>
+
   <div class="tblWrap"><table><thead id="head"></thead><tbody id="body"><tr><td colspan="8" class="empty">Loading…</td></tr></tbody></table></div>
   <div style="text-align:center;margin-top:12px"><button class="b-gray" id="moreBtn" style="display:none">SHOW MORE</button></div>
   <div class="foot" id="foot"></div>
@@ -72,11 +74,34 @@ window.DCRX = {
     if(/\b(NOT|NO|NON|PARTIAL|PARTIALLY)[\s-]*(CANCEL|REFUND|VOID)/.test(s)) return false;
     return /\b(CANCEL|REFUND|VOID)|\bNOT[\s-]+INCLUDED\b|\bEXCLUDED?\b/.test(s);
   },
+  /* Releasing Tracking is the basis. Saved DCR edits are only used to fill an OR or name that Tracking left blank. */
+  trackOv(ov, base){
+    const out = {}; ["or","name"].forEach(k => { if(ov && ov[k] && !base[k]) out[k] = ov[k]; });
+    return out;
+  },
+  /* units issued per component, counted the same way as the monthly report */
+  units(list){
+    const out = { WB:0, PRBC:0, FFP:0, PC:0, CRYO:0 };
+    const add = items => Object.values(items || {}).forEach(i => {
+      if(!i) return;
+      const s = String(i.type || i.component || "").toUpperCase(), k = s.replace(/[^A-Z0-9]/g, "");
+      const c = ["WB","WHOLEBLOOD","450CC","450ML","450"].includes(k) ? "WB" : /PRBC|PACKEDRED|PACKEDRBC/.test(k) ? "PRBC"
+        : /FFP|FRESHFROZEN|PLASMA/.test(k) ? "FFP" : (k === "PC" || /PLATELET|PLTC/.test(k)) ? "PC" : /CRYO/.test(k) ? "CRYO" : "";
+      if(c) out[c] += Number(i.qty ?? i.quantity ?? i.units ?? 0) || 0;
+    });
+    list.forEach(e => {
+      add(e.issued);
+      if(!Object.keys(e.issued || {}).length) Object.values(e.bloodTypes || {}).forEach(b => add(b && b.issued));
+    });
+    return out;
+  },
+  unitsText(u){ return Object.keys(u).map(c => c + " " + u[c]).join(" · "); },
   /* same as DCR.buildDay, with excluded lines zeroed (the saved data is not changed) */
   buildDay(D, date, rels, saved, prices, defs){
     const meta = {}; Object.keys(saved.lineMeta || {}).forEach(id => {
       const m = saved.lineMeta[id] || {};
-      meta[id] = this.excluded(m.remarks) ? { ...m, ov:{ ...(m.ov || {}), gross:0, discount:0 } } : m;
+      const ov = rels[id] ? this.trackOv(m.ov, D.releaseLine(rels[id], prices)) : {};
+      meta[id] = { ...m, ov: this.excluded(m.remarks) ? { ...ov, gross:0, discount:0 } : ov };
     });
     const extras = D.arr(saved.extras).map(x => this.excluded(x.remarks) ? { ...x, gross:0, discount:0 } : x);
     const rec = D.buildDay(date, rels, { ...saved, lineMeta:meta, extras }, prices, defs);
@@ -143,7 +168,13 @@ async function load(force){
     rs.forEach(c => { const v = c.val(); if(v && /^\d{4}-\d{2}-\d{2}$/.test(v.date || "")){ (byDate[v.date] = byDate[v.date] || {})[c.key] = v; } });
     const saved = ds.val() || {};
     const dates = [...new Set([...Object.keys(byDate), ...Object.keys(saved)])].filter(d => /^\d{4}-\d{2}-\d{2}$/.test(d));
-    const list = dates.map(d => window.DCRX.buildDay(D, d, byDate[d] || {}, saved[d] || {}, prices, defs)).filter(r => r.rows.length || (saved[r.date] && Object.keys(saved[r.date]).length));
+    const list = dates.map(d => {
+      const rec = window.DCRX.buildDay(D, d, byDate[d] || {}, saved[d] || {}, prices, defs);
+      const meta = (saved[d] || {}).lineMeta || {};
+      rec.rels = Object.values(byDate[d] || {});
+      rec.offRels = Object.keys(byDate[d] || {}).filter(id => window.DCRX.excluded((meta[id] || {}).remarks)).map(id => byDate[d][id]);
+      return rec;
+    }).filter(r => r.rows.length || (saved[r.date] && Object.keys(saved[r.date]).length));
     cache[ck] = list; all = list; fillDesc(); shown = PAGE; render();
   }catch(err){
     console.error(err);
@@ -174,6 +205,10 @@ function compute(){
 }
 function render(){
   const list = compute();
+  const period = all.filter(r => !$("fMonth").value || r.date.slice(5,7) === $("fMonth").value);
+  const off = period.flatMap(r => r.offRels);
+  $("sUnits").textContent = window.DCRX.unitsText(window.DCRX.units(period.flatMap(r => r.rels)));
+  $("sUnitsOff").textContent = off.length ? " (includes cancelled / refunded: " + window.DCRX.unitsText(window.DCRX.units(off)) + ")" : "";
   $("sCount").textContent = list.length; $("sA").style.display = view === "dcr" ? "" : "none";
   $("sEntries").textContent = list.reduce((a,x) => a + x.rows.length, 0);
   $("sOff").textContent = list.reduce((a,x) => a + x.rows.filter(r => window.DCRX.excluded(r.remarks)).length, 0);
