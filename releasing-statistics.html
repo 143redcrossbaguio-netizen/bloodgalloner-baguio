@@ -1136,6 +1136,7 @@ function buildReleasingStats(){
             issuedList: Array.isArray(entry.issued) ? entry.issued : [],
             amountPaid: amountPaid,
             discount: discount,
+            discountItems: Object.values(entry.discountItems || {}),
             netAmount: actualIncome,
             boxContainerQty: boxCount,
             computedTotal: computedTotal
@@ -1296,6 +1297,7 @@ function renderPatientCountTotalTable(entries, title){
     `;
 }
 
+const discItemsText=e=>(Number(e.discount)>0&&e.discountItems?Object.values(e.discountItems):[]).map(i=>`${Number(i.unit)||0} ${String(i.component).replace(/[<>&"]/g,"")}`).join(", ");
 function renderPatientDetailsTable(entries){
     if(!entries.length){
         return `<div class="muted">No patient records found.</div>`;
@@ -1335,7 +1337,7 @@ function renderPatientDetailsTable(entries){
                     <td class="left">${item.issuedText || ""}</td>
                     <td>${Number(item.computedTotal || 0).toFixed(2)}</td>
                     <td>${Number(item.amountPaid || 0).toFixed(2)}</td>
-                    <td>${Number(item.discount || 0).toFixed(2)}</td>
+                    <td>${Number(item.discount || 0).toFixed(2)}${Number(item.discount) > 0 ? `<br><small>${discItemsText(item) ? "on " + discItemsText(item) : "whole bill"}</small>` : ""}</td>
                     <td>${Number(item.netAmount || 0).toFixed(2)}</td>
                 </tr>
             `).join("")}
@@ -1383,6 +1385,7 @@ function renderPatientServedTable(patientServed){
                                     ${renderPatientDetailsTable(patientServed.discounted.entries)}
                                     ${renderPatientCountTotalTable(patientServed.discounted.entries, "DISCOUNTED PATIENT TOTAL")}
                                     ${renderIssuedComponentTotalTable(patientServed.discounted.entries, "DISCOUNTED ISSUED COMPONENT TOTAL")}
+                                    ${renderIssuedComponentTotalTable(patientServed.discounted.entries.map(e => ({...e, issuedList: e.discountItems.length ? e.discountItems.map(i => ({type:i.component, qty:i.unit})) : e.issuedList})), "UNITS ACTUALLY DISCOUNTED")}
                                 </div>
                             </td>
                         </tr>
