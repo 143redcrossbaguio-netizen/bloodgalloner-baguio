@@ -10,6 +10,28 @@
     <script src="https://www.gstatic.com/firebasejs/10.5.0/firebase-firestore-compat.js"></script>
     <script src="https://www.gstatic.com/firebasejs/10.5.0/firebase-database-compat.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/exceljs@4.4.0/dist/exceljs.min.js"></script>
+    <script src="dcr-common.js?v=20261111b"></script>
+<script>
+/* Lines whose remarks say cancelled / refunded / void / not included stay visible but count as 0. */
+window.DCRX = {
+  excluded(t){
+    const s = String(t || "").toUpperCase();
+    if(/\b(NOT|NO|NON|PARTIAL|PARTIALLY)[\s-]*(CANCEL|REFUND|VOID)/.test(s)) return false;
+    return /\b(CANCEL|REFUND|VOID)|\bNOT[\s-]+INCLUDED\b|\bEXCLUDED?\b/.test(s);
+  },
+  /* same as DCR.buildDay, with excluded lines zeroed (the saved data is not changed) */
+  buildDay(D, date, rels, saved, prices, defs){
+    const meta = {}; Object.keys(saved.lineMeta || {}).forEach(id => {
+      const m = saved.lineMeta[id] || {};
+      meta[id] = this.excluded(m.remarks) ? { ...m, ov:{ ...(m.ov || {}), gross:0, discount:0 } } : m;
+    });
+    const extras = D.arr(saved.extras).map(x => this.excluded(x.remarks) ? { ...x, gross:0, discount:0 } : x);
+    const rec = D.buildDay(date, rels, { ...saved, lineMeta:meta, extras }, prices, defs);
+    rec.rows.forEach(r => { if(this.excluded(r.remarks)){ r.amount = 0; r.waived = true; if("gross" in r) r.gross = 0; if("discount" in r) r.discount = 0; } });
+    return rec;
+  }
+};
+</script>
 
     <style>
         * { box-sizing: border-box; }
@@ -1470,9 +1492,16 @@ function computeComponentListValue(list, prices) {
 function computeComponentMoneyForEntry(entry, paymentGroup) {
     const prices = getEntryPrices(entry);
     const componentListValue = computeComponentListValue(entry.issued, prices);
+    const waived = Array.isArray(entry.waivedItems) ? entry.waivedItems : (entry.waived ? [{component:entry.waivedComponent, unit:entry.waivedUnit}] : []);
+    waived.forEach(w => {
+        const c = normReleaseComponent(w.component);
+        if (c) componentListValue[c] = Math.max(0, componentListValue[c] - parseNum(w.unit) * (prices[c] || 0));
+    });
     const componentListTotal = sumObj(componentListValue);
-    const boxListTotal = parseNum(entry.boxContainerQty) * (prices.BOX || 0);
-    const fullListTotal = componentListTotal + boxListTotal;
+    const waivedBoxes = waived.filter(w => /^BOX( CONTAINER)?$/i.test(String(w.component || "").trim())).reduce((n,w) => n + parseNum(w.unit), 0);
+    const boxListTotal = Math.max(0, parseNum(entry.boxContainerQty) - waivedBoxes) * (prices.BOX || 0);
+    // freight and misc. are part of the DCR amount but are not blood products
+    const fullListTotal = componentListTotal + boxListTotal + Math.max(0, parseNum(entry.freight)) + Math.max(0, parseNum(entry.misc));
     const amountPaid = parseNum(entry.amountPaid);
     const discount = parseNum(entry.discount);
     const netIncome = Math.max(0, amountPaid - discount);
@@ -1590,6 +1619,93 @@ function addRemittanceForEntry(remittance, entry, issuedCounts) {
         }
         remittance.total += amount;
     });
+}
+
+// ─── DCR MATCHING ───────────────────────────────────────────────────────────
+function dcrParseDesc(desc) {
+    const out = [];
+    const rx = /(?:(\d+)\s*(?:X\s*)?(?:UNITS?\s*(?:OF\s*)?)?)?(?<![A-Z])(PACKED\s*R(?:ED)?\s*(?:BLOOD\s*)?CELLS?|PRBC|WHOLE\s*BLOOD|WB|FRESH\s*FROZEN\s*PLASMA|FFP|CRYO[A-Z]*|PLATELETS?(?:\s*CONCENTRATE)?|PC)(?![A-Z])(?:\s*[-:(X]\s*(\d+)(?!\s*(?:CC|ML)))?/g;
+    let m;
+    const text = String(desc || "").toUpperCase().replace(/\([^)]*WAIVED[^)]*\)/g, "");
+    while ((m = rx.exec(text))) {
+        const type = normReleaseComponent(m[2]);
+        if (type) out.push({type, qty:Number(m[1] || m[3] || 1)});
+    }
+    return out;
+}
+
+async function loadDcrMonth(year, month) {
+    const key = monthKey(year, month);
+    const [days, prices] = await Promise.all([
+        rtdb.ref("dcr").orderByKey().startAt(key + "-01").endAt(key + "-31").once("value"),
+        rtdb.ref("settings/releasingPrices").once("value")
+    ]);
+    return {days: days.val() || {}, prices: window.DCR.normPrices(prices.val() || {})};
+}
+
+// Applies the DCR to the month's releases: same amounts, edits and cancellations as the DCR pages.
+function applyDcr(releases, dcr) {
+    const D = window.DCR;
+    const out = {releases:[], manual:[], excluded:[], total:0};
+    const money = v => {
+        const gross = D.num(v.gross), discount = Math.min(gross, D.num(v.discount));
+        return {gross, discount, net: Math.max(0, D.r2(gross - discount))};
+    };
+    releases.forEach(r => {
+        const id = String(r.__path || r.id).split("/").pop();
+        const m = dcr.days[r.date]?.lineMeta?.[id] || {};
+        const v = {...D.releaseLine(r, dcr.prices), ...(m.ov || {})};
+        const amt = money(v);
+        if (window.DCRX.excluded(m.remarks)) { out.excluded.push({date:r.date, or:v.or, name:v.name, remarks:m.remarks, amount:amt.net}); return; }
+        const rec = {...r, amountPaid:amt.gross, discount:amt.discount};
+        const edited = m.ov?.desc ? dcrParseDesc(m.ov.desc) : [];
+        if (edited.length) { rec.issued = edited; delete rec.bloodTypes; }
+        out.total += amt.net;
+        out.releases.push(rec);
+    });
+    Object.entries(dcr.days).forEach(([date, day]) => {
+        D.arr(day.extras).forEach(x => {
+            const amt = money(x);
+            const line = {date, or:x.or, name:x.name, desc:x.desc, remarks:x.remarks};
+            if (window.DCRX.excluded(x.remarks)) { out.excluded.push({...line, amount:amt.net}); return; }
+            // augmentation is already counted from the augmentation records; tests are not blood units
+            const items = /AUGMENT|CROSS|TYPING|SCREEN/i.test(x.desc || "") ? [] : dcrParseDesc(x.desc);
+            out.total += amt.net;
+            out.manual.push({...line, ...amt, items});
+        });
+    });
+    return out;
+}
+
+function addManualDcrLines(data, lines) {
+    lines.filter(l => l.items.length).forEach(l => {
+        const group = l.net <= 0 ? "noCharge" : (l.discount > 0 ? "discounted" : "pay");
+        const entry = {issued:l.items, amountPaid:l.gross, discount:l.discount, boxContainerQty:Number((/(\d+)\s*BOX/i.exec(l.desc || "") || [])[1] || 0)};
+        const counts = countComponentsFromList(l.items);
+        addReleaseCounts(data.issuedTotal, counts);
+        addReleaseCounts(data.unitsByPayment[group], counts);
+        addReleaseCounts(data.moneyByPayment[group], computeComponentMoneyForEntry(entry, group));
+        addRemittanceForEntry(data.remittance, {issued:l.items}, counts);
+    });
+}
+
+function renderDcrCheck(data) {
+    const r = data.releasingData, dcr = data.dcr, peso = n => Number(n || 0).toFixed(2);
+    let placed = 0;
+    const rows = components.map(c => {
+        const units = ["pay","discounted","noCharge"].reduce((s,g) => s + (r.unitsByPayment[g][c] || 0), 0);
+        const amount = ["pay","discounted","noCharge"].reduce((s,g) => s + (r.moneyByPayment[g][c] || 0), 0);
+        placed += amount;
+        return [c, units, peso(amount)];
+    });
+    rows.push(["Box containers / other (not in component rows)", "", peso(dcr.total - placed)]);
+    rows.push(["DCR TOTAL (compare with DCR Tracking)", "", peso(dcr.total)]);
+    const list = (head, items) => items.length ? "<br><b>" + head + "</b>" + table(["Date","OR","Name","Description / Remarks","Amount"],
+        items.map(x => [x.date, escH(x.or), escH(x.name), escH([x.desc, x.remarks].filter(Boolean).join(" - ")), peso(x.amount ?? x.net)])) : "";
+    return table(["Component","Units","Amount"], rows) +
+        list("Cancelled / refunded - NOT counted", dcr.excluded) +
+        list("Manual DCR lines counted in component rows", dcr.manual.filter(l => l.items.length)) +
+        list("Manual DCR lines NOT placed in any component row", dcr.manual.filter(l => !l.items.length));
 }
 
 function buildReleasingData(releases, augmentations) {
@@ -1726,7 +1842,8 @@ async function previewMonthlyReport() {
     showStatus("Loading " + monthNames[month - 1] + " " + year + " records from Firebase...", "info");
     lastRTDBDiagnostics = {};
     try {
-        const [donors, deferrals, releases, augmentations, mappings, partnerAliases, manual, prices] = await Promise.all([
+        if (!window.DCR || !window.DCR.releaseLine) throw new Error("dcr-common.js is missing. Put this page in the same folder as the DCR pages.");
+        const [donors, deferrals, releases, augmentations, mappings, partnerAliases, manual, prices, dcrRaw] = await Promise.all([
             loadFirestoreMonth("donorDatabase", year, month),
             loadFirestoreMonth("donorDeferrals", year, month),
             loadRTDBPathMonth("releasing", year, month),
@@ -1734,14 +1851,17 @@ async function previewMonthlyReport() {
             loadMappings(),
             loadPartnerAliases(),
             loadManualMonthlyInputs(year, month),
-            loadReleasingPrices()
+            loadReleasingPrices(),
+            loadDcrMonth(year, month)
         ]);
 
         const donorData = buildDonorData(donors, mappings, partnerAliases);
         const deferralData = buildDeferralData(deferrals, donors);
-        const releasingData = buildReleasingData(releases, augmentations);
+        const dcr = applyDcr(releases, dcrRaw);
+        const releasingData = buildReleasingData(dcr.releases, augmentations);
+        addManualDcrLines(releasingData, dcr.manual);
 
-        lastPreviewData = {month, year, donors, deferrals, releases, augmentations, mappings, partnerAliases, manual, donorData, deferralData, releasingData, rtdbDiagnostics:{...lastRTDBDiagnostics}, generatedAt: new Date()};
+        lastPreviewData = {month, year, dcr, donors, deferrals, releases, augmentations, mappings, partnerAliases, manual, donorData, deferralData, releasingData, rtdbDiagnostics:{...lastRTDBDiagnostics}, generatedAt: new Date()};
         renderPreview(lastPreviewData);
         document.getElementById("downloadExcelBtn").disabled = false;
         showStatus("Preview generated. " + regularReleaseSummaryText(lastPreviewData) + ". You can now download the mapped Excel template.", "ok");
@@ -1769,6 +1889,7 @@ function renderPreview(data) {
     `;
 
     document.getElementById("sheetPreviewContainer").innerHTML = `
+        ${sheetBlock("DCR Check - amounts and units", "green", renderDcrCheck(data), true)}
         ${sheetBlock("BS 323 - Monthly Summary", "blue", renderBS323(data), true)}
         ${sheetBlock("BS 324a - Collection / Components / Requests", "green", renderBS324a(data), true)}
         ${sheetBlock("BS 325 - Donor Profile", "purple", renderBS325(data), false)}
@@ -2468,6 +2589,8 @@ async function loadTemplateBuffer() {
         (fetchError ? "Last fetch error: " + (fetchError.message || fetchError) : "")
     );
 }
+
+["reportMonth","reportYear"].forEach(id => document.getElementById(id).addEventListener("change", () => clearPreview()));
 
 function setupTemplateFileInput(){
     const input = document.getElementById("templateFileInput");
