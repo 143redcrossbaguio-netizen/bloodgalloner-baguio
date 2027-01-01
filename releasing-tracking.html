@@ -996,6 +996,34 @@ function create(cfg){
 return {create,money};
 })();
 </script>
+<script>
+/* Pick how many units of each issued component get the discount. Blank = discount on the whole bill. */
+window.DiscountPicker=function(getIssued,price){
+  let want={},box=null,sig="",host=null;
+  const list=()=>{const m={};getIssued().forEach(i=>{if(i.qty>0)m[i.component]=(m[i.component]||0)+i.qty});return m};
+  const unit=(c,max)=>Math.max(0,Math.min(Number(want[c])||0,max));
+  const api={
+    mount(b){box=b},
+    set(items){want={};sig="";Object.values(items||{}).forEach(i=>want[i.component]=i.unit)},
+    get(){return Object.entries(list()).map(([c,max])=>({component:c,unit:unit(c,max)})).filter(i=>i.unit>0)},
+    base(){api.render();return api.get().reduce((a,i)=>a+i.unit*price(i.component),0)},
+    render(){
+      const root=host&&host.querySelector(".discBox");if(!root)return;
+      const L=list(),s=JSON.stringify(L);if(s===sig&&root.querySelector(".discPick"))return;sig=s;
+      let el=root.querySelector(".discPick");
+      if(!el){el=document.createElement("div");el.className="discPick";el.style.cssText="margin:8px 0;padding:8px;border:1px dashed #1565c0;border-radius:6px";root.insertBefore(el,root.querySelector(".discTotal"));}
+      el.innerHTML='<b>Discounted units</b> <small>(leave all blank to discount the whole bill)</small><div style="display:flex;flex-wrap:wrap;gap:10px;margin-top:6px">'+
+        Object.entries(L).map(([c,max])=>`<label style="display:flex;align-items:center;gap:4px;width:auto">${c}<input type="number" min="0" max="${max}" step="1" data-c="${c}" value="${unit(c,max)||""}" placeholder="0" style="width:70px;margin:0"> of ${max}</label>`).join("")+'</div>';
+      el.querySelectorAll("input").forEach(n=>n.addEventListener("input",e=>{e.stopPropagation();const c=n.dataset.c;want[c]=n.value;if(Number(n.value)>L[c])n.value=want[c]=L[c];box.refresh();}));
+    },
+    host(h){host=h}
+  };
+  return api;
+};
+</script>
+<script>
+const discItemsText=e=>(Number(e.discount)>0&&e.discountItems?Object.values(e.discountItems):[]).map(i=>`${Number(i.unit)||0} ${String(i.component).replace(/[<>&"]/g,"")}`).join(", ");
+</script>
 <style id="soaStyles">
 .soaDoc{font-family:Arial,Helvetica,sans-serif;color:#000;background:#fff;padding:18px 22px;font-size:12px;box-sizing:border-box;width:100%}
 .soaDoc .soaHead{display:flex;align-items:center;gap:14px;border-bottom:2px solid #1a1450;padding-bottom:8px}
@@ -1206,7 +1234,7 @@ function build(e,prices){
   for(let i=rows.length;i<4;i++)body+=`<tr><td>&nbsp;</td><td></td><td></td><td></td><td></td><td></td></tr>`;
   /* all charges live in the SAME bordered table: label right-justified across the first 5 columns, amount in the Amount column */
   const chg=[];
-  if(disc>0){const pct=gross>0?Math.round(disc/gross*10000)/100:0;chg.push([`Discount${pct?` (${pct}%)`:""}`,`(${money(disc)})`]);}
+  if(disc>0){const pct=gross>0?Math.round(disc/gross*10000)/100:0;chg.push([discItemsText(e)?`Discount on ${discItemsText(e)}`:`Discount${pct?` (${pct}%)`:""}`,`(${money(disc)})`]);}
   if(freight>0)chg.push(["Freight (Transport Fee)",money(freight)]);
   if(misc>0)chg.push([String(e.miscLabel||"").trim()||"Miscellaneous",money(misc)]);
   if(chg.length){
@@ -1537,6 +1565,7 @@ function buildDiscountCell(entry){
     ? Number(computeAugEntryTotal(entry))
     : Number(computeReleasingTotal(entry)) - computeWaivedDeduction(entry, getEntryPrices(entry)).waivedValue;
   const pct = base > 0 ? Math.round(disc / base * 10000) / 100 : 0;
+  if(discItemsText(entry)) return `${entry.discount}<br><b style="font-size:11px;color:#1565c0;">on ${discItemsText(entry)}</b>`;
   return `${entry.discount}` + (pct ? `<br><span style="font-size:11px;color:#1565c0;">${pct}% off</span>` : "");
 }
 
@@ -3282,11 +3311,20 @@ function computeEditReleasingBase(){
   return Math.max(0, total);
 }
 
+var DPICK = DiscountPicker(() => {
+  const items = [...document.querySelectorAll("#editRelIssuedContainer .editRelIssuedRow")].map(r => ({component:r.querySelector(".editRelIssuedType").value, qty:Number(r.querySelector(".editRelIssuedQty").value)||0}));
+  items.push({component:"BOX CONTAINER", qty:Number(document.getElementById("editRelBoxContainerQty").value)||0});
+  editRelWaivedItems().forEach(w => items.filter(i => i.component === w.component).reduce((left,i) => { const n = Math.min(left,i.qty); i.qty -= n; return left - n; }, Number(w.unit)||0));
+  return items;
+}, c => (currentReleasingPriceSnapshot || currentPrices)[c === "BOX CONTAINER" ? "BOX" : c] || 0);
+DPICK.host(document.getElementById("editRelDiscountMount"));
+
 const DISC_EDIT_REL = DiscountBox.create({
   mount: document.getElementById("editRelDiscountMount"),
   ids: { price:"editRelDiscountPrice", percent:"editRelDiscountPercent", less:"editRelDiscountLess", amount:"editRelDiscount" },
-  getTotal: computeEditReleasingBase
+  getTotal: () => DPICK.base() || computeEditReleasingBase()
 });
+DPICK.mount(DISC_EDIT_REL);
 
 function openReleasingModal(){
   document.getElementById("releasingModal").style.display = "block";
@@ -3358,6 +3396,7 @@ async function openEditReleasing(id){
     requests.forEach(item => addEditRelRequestRow(document.getElementById("editRelRequestContainer"), item));
     issued.forEach(item => addEditRelIssuedRow(document.getElementById("editRelIssuedContainer"), item));
 
+    DPICK.set(data.discountItems);
     DISC_EDIT_REL.set(data.discount);
     openReleasingModal();
   }catch(error){
@@ -3414,6 +3453,7 @@ window.saveReleasingEdit = async function(){
     issued,
     amountPaid: computeEditReleasingBase().toFixed(2),
     discount: document.getElementById("editRelDiscount").value,
+    discountItems: Number(document.getElementById("editRelDiscount").value) > 0 ? DPICK.get() : [],
     priceSnapshot: currentReleasingPriceSnapshot
   };
 
@@ -3722,7 +3762,7 @@ function exportReleasingCSV(){
   const filtered = getFilteredReleasingEntries();
 
   const rows = [
-    ["DATE","FACILITY","SURNAME","FIRSTNAME","AGE","SEX","BLOOD","OR","BOX_CONTAINER","REQUESTED","ISSUED","COMPUTED_TOTAL","AMOUNT_PAID","DISCOUNT"]
+    ["DATE","FACILITY","SURNAME","FIRSTNAME","AGE","SEX","BLOOD","OR","BOX_CONTAINER","REQUESTED","ISSUED","COMPUTED_TOTAL","AMOUNT_PAID","DISCOUNT","DISCOUNTED_UNITS"]
   ];
 
   filtered.forEach(e => {
@@ -3748,7 +3788,8 @@ function exportReleasingCSV(){
       iss,
       computeReleasingTotal(e),
       computeFinalTotal(e, computeReleasingTotal(e)),
-      e.discount || ""
+      e.discount || "",
+      discItemsText(e)
     ]);
   });
 
