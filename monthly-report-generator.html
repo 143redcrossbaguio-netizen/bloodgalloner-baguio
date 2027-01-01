@@ -2514,6 +2514,37 @@ function clearManualOnlySheets(workbook, data) {
     }
 }
 
+// The template keeps old totals stored beside its formulas; previews (Quick Look, phone) show those, so store fresh ones.
+// Covers SUM(...) and single-cell references, including shared formulas.
+function refreshFormulaResults(workbook) {
+    const simple = /^(SUM\([A-Z0-9:,]+\)|\(?[A-Z]+\d+\)?)$/;
+    workbook.eachSheet(ws => {
+        const valueOf = addr => {
+            const cell = ws.getCell(addr), v = cell.value;
+            if (!v || typeof v !== "object" || v instanceof Date) return v;
+            const f = String(cell.formula || "");
+            if (!simple.test(f)) return v.result;
+            if (!f.startsWith("SUM")) return valueOf(f.replace(/[()]/g, ""));
+            let total = 0;
+            f.slice(4, -1).split(",").forEach(part => {
+                const [from, to] = part.split(":");
+                const a = ws.getCell(from), b = ws.getCell(to || from);
+                for (let r = a.row; r <= b.row; r++) for (let c = a.col; c <= b.col; c++) {
+                    const x = valueOf(ws.getCell(r, c).address);
+                    if (typeof x === "number") total += x;
+                }
+            });
+            return total;
+        };
+        const updates = [];
+        ws.eachRow(row => row.eachCell(cell => {
+            const f = cell.formula;
+            if (f && simple.test(f)) updates.push([cell, f, valueOf(cell.address)]);
+        }));
+        updates.forEach(([cell, formula, result]) => { cell.value = {formula, result: result ?? 0}; });
+    });
+}
+
 function fillWorkbook(workbook, data) {
     clearManualOnlySheets(workbook, data);
     fillBS323(workbook, data);
@@ -2609,6 +2640,7 @@ async function downloadExcelReport() {
         await workbook.xlsx.load(buffer);
         fillWorkbook(workbook, lastPreviewData);
         sanitizeSharedFormulaClones(workbook);
+        refreshFormulaResults(workbook);
         const out = await workbook.xlsx.writeBuffer();
         const blob = new Blob([out], {type:"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"});
         const name = `${monthNames[lastPreviewData.month - 1].toUpperCase()}-${lastPreviewData.year}-MONTHLY-REPORT.xlsx`;
