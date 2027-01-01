@@ -1621,19 +1621,9 @@ function addRemittanceForEntry(remittance, entry, issuedCounts) {
     });
 }
 
-// ─── DCR MATCHING ───────────────────────────────────────────────────────────
-function dcrParseDesc(desc) {
-    const out = [];
-    const rx = /(?:(\d+)\s*(?:X\s*)?(?:UNITS?\s*(?:OF\s*)?)?)?(?<![A-Z])(PACKED\s*R(?:ED)?\s*(?:BLOOD\s*)?CELLS?|PRBC|WHOLE\s*BLOOD|WB|FRESH\s*FROZEN\s*PLASMA|FFP|CRYO[A-Z]*|PLATELETS?(?:\s*CONCENTRATE)?|PC)(?![A-Z])(?:\s*[-:(X]\s*(\d+)(?!\d|\s*(?:CC|ML)))?/g;
-    let m;
-    const text = String(desc || "").toUpperCase().replace(/\([^)]*WAIVED[^)]*\)/g, "");
-    while ((m = rx.exec(text))) {
-        const type = normReleaseComponent(m[2]);
-        if (type) out.push({type, qty:Number(m[1] || m[3] || 1)});
-    }
-    return out;
-}
-
+// ─── DCR CHECK (comparison only) ────────────────────────────────────────────
+// BS 323 and BM7 are computed from Releasing records (same source as Releasing Statistics).
+// The DCR never adds to or changes those numbers; differences are only listed for checking.
 async function loadDcrMonth(year, month) {
     const key = monthKey(year, month);
     const [days, prices] = await Promise.all([
@@ -1643,69 +1633,55 @@ async function loadDcrMonth(year, month) {
     return {days: days.val() || {}, prices: window.DCR.normPrices(prices.val() || {})};
 }
 
-// Applies the DCR to the month's releases: same amounts, edits and cancellations as the DCR pages.
-function applyDcr(releases, dcr) {
+// Reads the DCR for the month and reports what differs from Releasing. Changes nothing in the report.
+function checkDcr(releases, dcr) {
     const D = window.DCR;
-    const out = {releases:[], manual:[], excluded:[], total:0};
-    const money = v => {
-        const gross = D.num(v.gross), discount = Math.min(gross, D.num(v.discount));
-        return {gross, discount, net: Math.max(0, D.r2(gross - discount))};
-    };
+    const out = {manual:[], cancelled:[], edited:[], total:0};
+    const net = v => Math.max(0, D.r2(D.num(v.gross) - Math.min(D.num(v.gross), D.num(v.discount))));
     releases.forEach(r => {
         const id = String(r.__path || r.id).split("/").pop();
         const m = dcr.days[r.date]?.lineMeta?.[id] || {};
-        const v = {...D.releaseLine(r, dcr.prices), ...(m.ov || {})};
-        const amt = money(v);
-        if (window.DCRX.excluded(m.remarks)) { out.excluded.push({date:r.date, or:v.or, name:v.name, remarks:m.remarks, amount:amt.net}); return; }
-        const rec = {...r, amountPaid:amt.gross, discount:amt.discount};
-        const edited = m.ov?.desc ? dcrParseDesc(m.ov.desc) : [];
-        if (edited.length) { rec.issued = edited; delete rec.bloodTypes; }
-        out.total += amt.net;
-        out.releases.push(rec);
+        const base = D.releaseLine(r, dcr.prices);
+        const v = {...base, ...(m.ov || {})};
+        const line = {date:r.date, or:v.or, name:v.name, remarks:m.remarks, amount:net(v)};
+        if (window.DCRX.excluded(m.remarks)) { out.cancelled.push(line); return; }
+        if (m.ov && (net(v) !== net(base) || (m.ov.desc && m.ov.desc !== base.desc))) out.edited.push({...line, desc:v.desc, was:net(base)});
+        out.total += net(v);
     });
     Object.entries(dcr.days).forEach(([date, day]) => {
         D.arr(day.extras).forEach(x => {
-            const amt = money(x);
-            const line = {date, or:x.or, name:x.name, desc:x.desc, remarks:x.remarks};
-            if (window.DCRX.excluded(x.remarks)) { out.excluded.push({...line, amount:amt.net}); return; }
-            // augmentation is already counted from the augmentation records; tests are not blood units
-            const items = /AUGMENT|CROSS|TYPING|SCREEN/i.test(x.desc || "") ? [] : dcrParseDesc(x.desc);
-            out.total += amt.net;
-            out.manual.push({...line, ...amt, items});
+            const line = {date, or:x.or, name:x.name, desc:x.desc, remarks:x.remarks, amount:net(x)};
+            if (window.DCRX.excluded(x.remarks)) { out.cancelled.push(line); return; }
+            out.total += line.amount;
+            out.manual.push(line);
         });
     });
     return out;
 }
 
-function addManualDcrLines(data, lines) {
-    lines.filter(l => l.items.length).forEach(l => {
-        const group = l.net <= 0 ? "noCharge" : (l.discount > 0 ? "discounted" : "pay");
-        const entry = {issued:l.items, amountPaid:l.gross, discount:l.discount, boxContainerQty:Number((/(\d+)\s*BOX/i.exec(l.desc || "") || [])[1] || 0)};
-        const counts = countComponentsFromList(l.items);
-        addReleaseCounts(data.issuedTotal, counts);
-        addReleaseCounts(data.unitsByPayment[group], counts);
-        addReleaseCounts(data.moneyByPayment[group], computeComponentMoneyForEntry(entry, group));
-        addRemittanceForEntry(data.remittance, {issued:l.items}, counts);
-    });
-}
-
 function renderDcrCheck(data) {
     const r = data.releasingData, dcr = data.dcr, peso = n => Number(n || 0).toFixed(2);
-    let placed = 0;
+    const groups = ["pay","discounted","noCharge"];
+    const counted = data.releases.map(x => ({x, c:getIssuedCountsForRecord(x)}));
     const rows = components.map(c => {
-        const units = ["pay","discounted","noCharge"].reduce((s,g) => s + (r.unitsByPayment[g][c] || 0), 0);
-        const amount = ["pay","discounted","noCharge"].reduce((s,g) => s + (r.moneyByPayment[g][c] || 0), 0);
-        placed += amount;
-        return [c, units, peso(amount)];
+        const units = g => r.unitsByPayment[g][c] || 0;
+        return [c, counted.filter(e => e.c[c] > 0).length, units("pay"), units("discounted"), units("noCharge"),
+            groups.reduce((s,g) => s + units(g), 0), peso(groups.reduce((s,g) => s + (r.moneyByPayment[g][c] || 0), 0))];
     });
-    rows.push(["Box containers / other (not in component rows)", "", peso(dcr.total - placed)]);
-    rows.push(["DCR TOTAL (compare with DCR Tracking)", "", peso(dcr.total)]);
+    const multi = counted.filter(e => components.some(c => e.c[c] > 1)).map(e => [
+        escH(e.x.date), escH(e.x.or), escH([e.x.surname, e.x.firstname].filter(Boolean).join(", ")),
+        escH(components.filter(c => e.c[c]).map(c => c + " " + e.c[c]).join(", "))
+    ]);
+    let html = "<b>Units are not the same as entries: one entry can have 2 or more units. Amount is pesos.</b>" +
+        table(["Component","Entries","Pay units","Discounted units","No charge units","Total units","Amount (PHP)"], rows);
+    if (multi.length) html += "<br><b>Entries with 2 or more units of one component</b>" + table(["Date","OR","Name","Units"], multi);
+    if (!dcr) return html + "<br>DCR could not be read, so no DCR comparison is shown. The report numbers are not affected.";
     const list = (head, items) => items.length ? "<br><b>" + head + "</b>" + table(["Date","OR","Name","Description / Remarks","Amount"],
-        items.map(x => [x.date, escH(x.or), escH(x.name), escH([x.desc, x.remarks].filter(Boolean).join(" - ")), peso(x.amount ?? x.net)])) : "";
-    return table(["Component","Units","Amount"], rows) +
-        list("Cancelled / refunded - NOT counted", dcr.excluded) +
-        list("Manual DCR lines counted in component rows", dcr.manual.filter(l => l.items.length)) +
-        list("Manual DCR lines NOT placed in any component row", dcr.manual.filter(l => !l.items.length));
+        items.map(x => [escH(x.date), escH(x.or), escH(x.name), escH([x.desc, x.remarks].filter(Boolean).join(" - ")), peso(x.amount)])) : "";
+    return html + "<br><b>DCR total for the month: " + peso(dcr.total) + "</b> (also includes box containers, manual lines and other fees, so it will not equal the BPF in BS 323)" +
+        list("Marked cancelled / refunded in DCR, but still in Releasing and STILL COUNTED here. Please check.", dcr.cancelled) +
+        list("Amount or description edited in DCR (report uses the Releasing value)", dcr.edited) +
+        list("Manual DCR lines (NOT added to the report)", dcr.manual);
 }
 
 function buildReleasingData(releases, augmentations) {
@@ -1842,7 +1818,6 @@ async function previewMonthlyReport() {
     showStatus("Loading " + monthNames[month - 1] + " " + year + " records from Firebase...", "info");
     lastRTDBDiagnostics = {};
     try {
-        if (!window.DCR || !window.DCR.releaseLine) throw new Error("dcr-common.js is missing. Put this page in the same folder as the DCR pages.");
         const [donors, deferrals, releases, augmentations, mappings, partnerAliases, manual, prices, dcrRaw] = await Promise.all([
             loadFirestoreMonth("donorDatabase", year, month),
             loadFirestoreMonth("donorDeferrals", year, month),
@@ -1852,14 +1827,14 @@ async function previewMonthlyReport() {
             loadPartnerAliases(),
             loadManualMonthlyInputs(year, month),
             loadReleasingPrices(),
-            loadDcrMonth(year, month)
+            loadDcrMonth(year, month).catch(e => { console.warn("DCR load failed:", e); return null; })
         ]);
 
         const donorData = buildDonorData(donors, mappings, partnerAliases);
         const deferralData = buildDeferralData(deferrals, donors);
-        const dcr = applyDcr(releases, dcrRaw);
-        const releasingData = buildReleasingData(dcr.releases, augmentations);
-        addManualDcrLines(releasingData, dcr.manual);
+        const releasingData = buildReleasingData(releases, augmentations);
+        let dcr = null;
+        try { if (dcrRaw) dcr = checkDcr(releases, dcrRaw); } catch (e) { console.warn("DCR check failed:", e); }
 
         lastPreviewData = {month, year, dcr, donors, deferrals, releases, augmentations, mappings, partnerAliases, manual, donorData, deferralData, releasingData, rtdbDiagnostics:{...lastRTDBDiagnostics}, generatedAt: new Date()};
         renderPreview(lastPreviewData);
@@ -1889,7 +1864,7 @@ function renderPreview(data) {
     `;
 
     document.getElementById("sheetPreviewContainer").innerHTML = `
-        ${sheetBlock("DCR Check - amounts and units", "green", renderDcrCheck(data), true)}
+        ${sheetBlock("Check - units, entries and DCR differences", "green", renderDcrCheck(data), true)}
         ${sheetBlock("BS 323 - Monthly Summary", "blue", renderBS323(data), true)}
         ${sheetBlock("BS 324a - Collection / Components / Requests", "green", renderBS324a(data), true)}
         ${sheetBlock("BS 325 - Donor Profile", "purple", renderBS325(data), false)}
