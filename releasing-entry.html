@@ -744,7 +744,7 @@ function create(cfg){
   root.innerHTML=`<div class="discBox">
     <div class="discTitle">DISCOUNT</div>
     <div class="discHint">Type in <b>any one</b> of the three boxes &mdash; the other two are calculated automatically. Clear the box to remove the discount.</div>
-    <div class="discTotal">Total before discount: <b data-d="total">&#8369;0.00</b></div>
+    <div class="discTotal">Discount applies to: <b data-d="total">&#8369;0.00</b></div>
     <div class="discGrid">
       <div><label for="${ids.price}">AMOUNT TO PAY<small>discounted price</small></label><input type="number" inputmode="decimal" step="any" min="0" id="${ids.price}" placeholder="0.00" autocomplete="off"></div>
       <div><label for="${ids.percent}">DISCOUNT %<small>percentage off</small></label><input type="number" inputmode="decimal" step="any" min="0" max="100" id="${ids.percent}" placeholder="0" autocomplete="off"></div>
@@ -821,6 +821,34 @@ function create(cfg){
 }
 return {create,money};
 })();
+</script>
+<script>
+/* Pick how many units of each issued component get the discount. Blank = discount on the whole bill. */
+window.DiscountPicker=function(getIssued,price){
+  let want={},box=null,sig="",host=null;
+  const list=()=>{const m={};getIssued().forEach(i=>{if(i.qty>0)m[i.component]=(m[i.component]||0)+i.qty});return m};
+  const unit=(c,max)=>Math.max(0,Math.min(Number(want[c])||0,max));
+  const api={
+    mount(b){box=b},
+    set(items){want={};sig="";Object.values(items||{}).forEach(i=>want[i.component]=i.unit)},
+    get(){return Object.entries(list()).map(([c,max])=>({component:c,unit:unit(c,max)})).filter(i=>i.unit>0)},
+    base(){api.render();return api.get().reduce((a,i)=>a+i.unit*price(i.component),0)},
+    render(){
+      const root=host&&host.querySelector(".discBox");if(!root)return;
+      const L=list(),s=JSON.stringify(L);if(s===sig&&root.querySelector(".discPick"))return;sig=s;
+      let el=root.querySelector(".discPick");
+      if(!el){el=document.createElement("div");el.className="discPick";el.style.cssText="margin:8px 0;padding:8px;border:1px dashed #1565c0;border-radius:6px";root.insertBefore(el,root.querySelector(".discTotal"));}
+      el.innerHTML='<b>Discounted units</b> <small>(leave all blank to discount the whole bill)</small><div style="display:flex;flex-wrap:wrap;gap:10px;margin-top:6px">'+
+        Object.entries(L).map(([c,max])=>`<label style="display:flex;align-items:center;gap:4px;width:auto">${c}<input type="number" min="0" max="${max}" step="1" data-c="${c}" value="${unit(c,max)||""}" placeholder="0" style="width:70px;margin:0"> of ${max}</label>`).join("")+'</div>';
+      el.querySelectorAll("input").forEach(n=>n.addEventListener("input",e=>{e.stopPropagation();const c=n.dataset.c;want[c]=n.value;if(Number(n.value)>L[c])n.value=want[c]=L[c];box.refresh();}));
+    },
+    host(h){host=h}
+  };
+  return api;
+};
+</script>
+<script>
+const discItemsText=e=>(Number(e.discount)>0&&e.discountItems?Object.values(e.discountItems):[]).map(i=>`${Number(i.unit)||0} ${String(i.component).replace(/[<>&"]/g,"")}`).join(", ");
 </script>
 <style id="soaStyles">
 .soaDoc{font-family:Arial,Helvetica,sans-serif;color:#000;background:#fff;padding:18px 22px;font-size:12px;box-sizing:border-box;width:100%}
@@ -1032,7 +1060,7 @@ function build(e,prices){
   for(let i=rows.length;i<4;i++)body+=`<tr><td>&nbsp;</td><td></td><td></td><td></td><td></td><td></td></tr>`;
   /* all charges live in the SAME bordered table: label right-justified across the first 5 columns, amount in the Amount column */
   const chg=[];
-  if(disc>0){const pct=gross>0?Math.round(disc/gross*10000)/100:0;chg.push([`Discount${pct?` (${pct}%)`:""}`,`(${money(disc)})`]);}
+  if(disc>0){const pct=gross>0?Math.round(disc/gross*10000)/100:0;chg.push([discItemsText(e)?`Discount on ${discItemsText(e)}`:`Discount${pct?` (${pct}%)`:""}`,`(${money(disc)})`]);}
   if(freight>0)chg.push(["Freight (Transport Fee)",money(freight)]);
   if(misc>0)chg.push([String(e.miscLabel||"").trim()||"Miscellaneous",money(misc)]);
   if(chg.length){
@@ -1964,15 +1992,25 @@ function computeIssuedTotal(){
   validateRequestedIssuedCompatibility();
 }
 
+var DPICK = DiscountPicker(() => {
+  const items = [...document.querySelectorAll(".issuedRow")].map(r => ({component:r.querySelector(".issuedType").value, qty:Number(r.querySelector(".issuedQty").value)||0}));
+  items.push({component:"BOX CONTAINER", qty:Number(document.getElementById("boxContainerQty").value)||0});
+  if(waivedActive) document.querySelectorAll(".waivedRow").forEach(r => items.filter(i => i.component === r.querySelector(".waivedComponent").value).reduce((left,i) => { const n = Math.min(left,i.qty); i.qty -= n; return left - n; }, Number(r.querySelector(".waivedUnit").value)||0));
+  return items;
+}, c => (c === "BOX CONTAINER" ? componentPrices.BOXCONTAINER : componentPrices[c]) || 0);
+DPICK.host(document.getElementById("discountSection"));
+
 /* Discount panel for the main releasing form (amount to pay / % / less are all editable) */
 const DISC_MAIN = DiscountBox.create({
   mount: document.getElementById("discountSection"),
   ids: { price:"discountPrice", percent:"discountPercent", less:"discountLess", amount:"discount" },
-  getTotal: () => Number(document.getElementById("amountPaid").value) || 0,
+  getTotal: () => DPICK.base() || Number(document.getElementById("amountPaid").value) || 0,
   button: document.getElementById("discountBtn")
 });
+DPICK.mount(DISC_MAIN); DPICK.render();
 
 function resetForm(){
+  DPICK.set([]);
   currentReleasingPriceSnapshot = null;
   selectedLoadedId = null;
   waivedActive = false;
@@ -2134,6 +2172,7 @@ function loadEntryIntoForm(id, entry){
 
   if(discountAmount > 0){
     document.getElementById("discountSection").style.display = "block";
+    DPICK.set(entry.discountItems);
     DISC_MAIN.set(discountAmount);
   }else{
     DISC_MAIN.clear();
@@ -2314,6 +2353,7 @@ saveBtn.addEventListener("click", async () => {
     issued: issued,
     amountPaid: document.getElementById("amountPaid").value,
     discount: document.getElementById("discount").value || 0,
+    discountItems: Number(document.getElementById("discount").value) > 0 ? DPICK.get() : [],
     waived: waivedActive,
     waivedItems: waivedItems,
     waivedComponent: waivedItems[0]?.component || "",
